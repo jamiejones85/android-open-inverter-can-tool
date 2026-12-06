@@ -205,6 +205,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun loadDbForNode(nodeId: Int, forceReload: Boolean = false): ParamDb? {
         val dir = File(ctx.filesDir, "dbcache").apply { mkdirs() }
         sdo.nodeId = nodeId
+
+        val existingFiles = dir.listFiles { _, name -> name.startsWith("$nodeId-") }?.sortedByDescending { it.lastModified() }
+
+        // 1. If not forcing reload, automatically load and show the cached parameters for this node
+        if (!forceReload) {
+            if (!existingFiles.isNullOrEmpty()) {
+                for (f in existingFiles) {
+                    runCatching { return ParamDbParser.parse(f.readText()) }
+                }
+            }
+            // Fallback to default params.json asset if no cached file for this node yet
+            try {
+                val assetJson = ctx.assets.open("params.json").bufferedReader().use { it.readText() }
+                if (assetJson.isNotBlank()) {
+                    runCatching { return ParamDbParser.parse(assetJson) }
+                }
+            } catch (e: Exception) {}
+        }
+
+        // 2. Fetch fresh database from device via SDO when forceReload = true (or if no cache existed)
         val checksum = try {
             sdo.timeoutMs = 2000
             node.dbChecksum()
@@ -214,37 +234,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             sdo.timeoutMs = 1000
         }
 
-        val existingFiles = dir.listFiles { _, name -> name.startsWith("$nodeId-") }?.sortedByDescending { it.lastModified() }
-        val exactFile = if (checksum != 0L) File(dir, "$nodeId-$checksum.json") else null
-
-        if (forceReload) {
-            exactFile?.delete()
-            existingFiles?.forEach { runCatching { it.delete() } }
-        } else {
-            // 1. Try exact node & checksum cache
-            if (exactFile != null && exactFile.exists()) {
-                runCatching { return ParamDbParser.parse(exactFile.readText()) }
-            }
-
-            // 2. Try any cached file for this specific node
-            if (!existingFiles.isNullOrEmpty()) {
-                for (f in existingFiles) {
-                    runCatching { return ParamDbParser.parse(f.readText()) }
-                }
-            }
-        }
-
-        // 3. Try downloading from device via SDO (with SdoClient retry support)
         try {
             sdo.timeoutMs = 10000
             val json = node.dbJson()
-            if (json.isNotBlank()) {
+            if (json.isNotBlank() && json.startsWith("{")) {
                 val db = ParamDbParser.parse(json)
-                val versionStr = db.byName["version"]?.let { p ->
-                    runCatching { formatValue(p, node.read(p)) }.getOrNull()
-                }?.replace(Regex("[^a-zA-Z0-9._-]"), "_") ?: checksum.toString()
-
-                val cacheFile = File(dir, "$nodeId-$versionStr.json")
+                val cacheFile = File(dir, "$nodeId-$checksum.json")
                 cacheFile.writeText(json)
                 return db
             }
@@ -254,14 +249,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             sdo.timeoutMs = 1000
         }
 
-        // 4. Fallback: Load default params.json from app assets
-        try {
-            val assetJson = ctx.assets.open("params.json").bufferedReader().use { it.readText() }
-            if (assetJson.isNotBlank()) {
-                runCatching { return ParamDbParser.parse(assetJson) }
+        // Fallback: If SDO reload failed, return existing cached db if available
+        if (!existingFiles.isNullOrEmpty()) {
+            for (f in existingFiles) {
+                runCatching { return ParamDbParser.parse(f.readText()) }
             }
-        } catch (e: Exception) {
-            // Asset fallback failed
         }
 
         return null
